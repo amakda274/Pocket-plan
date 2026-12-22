@@ -1,0 +1,104 @@
+name: Build PocketPlan
+
+on:
+  push:
+  workflow_dispatch:
+    inputs:
+      create_key:
+        description: "Only create a new signing key (do this once)"
+        type: boolean
+        default: false
+
+jobs:
+  signing-key:
+    if: ${{ inputs.create_key == true }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v6
+        with: { distribution: temurin, java-version: "21" }
+      - name: Create upload key
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          PRIVATE: ${{ github.event.repository.private }}
+        run: |
+          [ "$PRIVATE" = "true" ] || { echo "Make the repository private first."; exit 1; }
+          [ ${#KEYSTORE_PASSWORD} -ge 8 ] || { echo "Add a KEYSTORE_PASSWORD secret of 8+ characters first."; exit 1; }
+          mkdir key
+          keytool -genkeypair -keystore key/upload.jks -alias upload -keyalg RSA -keysize 2048 -validity 10000 \
+            -storepass "$KEYSTORE_PASSWORD" -keypass "$KEYSTORE_PASSWORD" -dname "CN=PocketPlan"
+          base64 -w0 key/upload.jks > key/KEYSTORE_BASE64.txt
+      - uses: actions/upload-artifact@v7
+        with: { name: signing-key-KEEP-SAFE, path: key, retention-days: 1 }
+
+  build:
+    if: ${{ inputs.create_key != true }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Unzip the project if it was uploaded as a zip
+        run: if [ -f PocketPlan-project.zip ]; then unzip -oq PocketPlan-project.zip -x '.github/*'; fi
+      - uses: actions/setup-java@v6
+        with: { distribution: temurin, java-version: "21" }
+      - uses: gradle/actions/setup-gradle@v6
+        with: { gradle-version: "9.6.0" }
+      - name: Prepare signing key
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/upload.jks"
+            echo "KEYSTORE_FILE=$RUNNER_TEMP/upload.jks" >> "$GITHUB_ENV"
+          fi
+      - name: Unit tests, lint and builds
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: upload
+          KEY_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+        run: gradle testDebugUnitTest lintDebug assembleDebug assembleRelease bundleRelease --stacktrace
+      - uses: actions/upload-artifact@v7
+        with: { name: debug-apk, path: app/build/outputs/apk/debug/*.apk }
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.KEYSTORE_FILE && 'release-signed' || 'release-UNSIGNED' }}
+          path: |
+            app/build/outputs/apk/release/*.apk
+            app/build/outputs/bundle/release/*.aab
+      - name: List the permissions in the release app
+        run: |
+          "$(ls -d $ANDROID_HOME/build-tools/* | sort -V | tail -1)/aapt2" dump permissions app/build/outputs/apk/release/*.apk
+
+  device-tests:
+    if: ${{ inputs.create_key != true }}
+    needs: build
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: phone, size: 1080x1920, density: 420 }
+          - { name: small-phone, size: 720x1280, density: 320 }
+          - { name: tablet, size: 1600x2560, density: 320 }
+    steps:
+      - uses: actions/checkout@v7
+      - name: Unzip the project if it was uploaded as a zip
+        run: if [ -f PocketPlan-project.zip ]; then unzip -oq PocketPlan-project.zip -x '.github/*'; fi
+      - uses: actions/setup-java@v6
+        with: { distribution: temurin, java-version: "21" }
+      - uses: gradle/actions/setup-gradle@v6
+        with: { gradle-version: "9.6.0" }
+      - name: Allow the emulator to use hardware acceleration
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
+      - uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          arch: x86_64
+          target: google_apis
+          disable-animations: true
+          script: |
+            adb shell wm size ${{ matrix.size }} && adb shell wm density ${{ matrix.density }}
+            gradle connectedDebugAndroidTest -Pandroid.testInstrumentationRunnerArguments.screenshots=true; r=$?; mkdir -p shots; adb pull /data/local/tmp/shots/. shots/ || true; exit $r
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with: { name: "screenshots-${{ matrix.name }}", path: shots, if-no-files-found: warn }
